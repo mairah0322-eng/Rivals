@@ -1,0 +1,217 @@
+-- Client-only LocalScript for a simple Duel UI and flow
+-- Put this in StarterPlayerScripts
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ContextActionService = game:GetService("ContextActionService")
+local RunService = game:GetService("RunService")
+
+local player = Players.LocalPlayer
+
+-- RemoteEvents expected in ReplicatedStorage
+local DuelRequest = ReplicatedStorage:WaitForChild("DuelRequest")
+local DuelStarted = ReplicatedStorage:WaitForChild("DuelStarted")
+local DuelEnded = ReplicatedStorage:WaitForChild("DuelEnded")
+
+-- UI creation (so you can drop this in and it works without pre-made GUI)
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "DuelGUI"
+screenGui.ResetOnSpawn = false
+screenGui.Parent = player:WaitForChild("PlayerGui")
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Size = UDim2.new(0, 300, 0, 120)
+mainFrame.Position = UDim2.new(0.5, -150, 0.85, 0)
+mainFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+mainFrame.BackgroundTransparency = 0.15
+mainFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+mainFrame.BorderSizePixel = 0
+mainFrame.Parent = screenGui
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -16, 0, 24)
+title.Position = UDim2.new(0, 8, 0, 8)
+title.BackgroundTransparency = 1
+title.Text = "Duel"
+title.TextColor3 = Color3.fromRGB(255,255,255)
+title.Font = Enum.Font.SourceSansBold
+title.TextSize = 20
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = mainFrame
+
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(1, -16, 0, 20)
+statusLabel.Position = UDim2.new(0, 8, 0, 36)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Text = "Status: Idle"
+statusLabel.TextColor3 = Color3.fromRGB(200,200,200)
+statusLabel.Font = Enum.Font.SourceSans
+statusLabel.TextSize = 16
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.Parent = mainFrame
+
+local opponentLabel = Instance.new("TextLabel")
+opponentLabel.Size = UDim2.new(1, -16, 0, 20)
+opponentLabel.Position = UDim2.new(0, 8, 0, 58)
+opponentLabel.BackgroundTransparency = 1
+opponentLabel.Text = "Opponent: -"
+opponentLabel.TextColor3 = Color3.fromRGB(200,200,200)
+opponentLabel.Font = Enum.Font.SourceSans
+opponentLabel.TextSize = 16
+opponentLabel.TextXAlignment = Enum.TextXAlignment.Left
+opponentLabel.Parent = mainFrame
+
+local timerLabel = Instance.new("TextLabel")
+timerLabel.Size = UDim2.new(1, -16, 0, 20)
+timerLabel.Position = UDim2.new(0, 8, 0, 80)
+timerLabel.BackgroundTransparency = 1
+timerLabel.Text = ""
+timerLabel.TextColor3 = Color3.fromRGB(255,150,50)
+timerLabel.Font = Enum.Font.SourceSansBold
+timerLabel.TextSize = 18
+timerLabel.TextXAlignment = Enum.TextXAlignment.Left
+timerLabel.Parent = mainFrame
+
+local joinButton = Instance.new("TextButton")
+joinButton.Size = UDim2.new(0, 100, 0, 28)
+joinButton.Position = UDim2.new(1, -108, 0, 8)
+joinButton.BackgroundColor3 = Color3.fromRGB(35, 150, 70)
+joinButton.TextColor3 = Color3.fromRGB(255,255,255)
+joinButton.Font = Enum.Font.SourceSansBold
+joinButton.TextSize = 16
+joinButton.Text = "Join Duel"
+joinButton.Parent = mainFrame
+
+local function setStatus(text)
+    statusLabel.Text = "Status: " .. text
+end
+
+local inQueue = false
+local inDuel = false
+local currentDuelId = nil
+local opponentPlayer = nil
+local savedWalkSpeed, savedJumpPower
+
+-- Simple local movement lock while in duel (client-side only)
+local function disableLocalMovement()
+    local char = player.Character
+    if not char then return end
+    local humanoid = char:FindFirstChildWhichIsA("Humanoid")
+    if humanoid then
+        savedWalkSpeed = humanoid.WalkSpeed
+        savedJumpPower = humanoid.JumpPower
+        humanoid.WalkSpeed = 0
+        humanoid.JumpPower = 0
+    end
+    -- Block default camera controls and some keys via ContextActionService
+    local function blockAction(name, state, input)
+        return Enum.ContextActionResult.Sink
+    end
+    ContextActionService:BindAction("DuelBlockMove", blockAction, false,
+        Enum.KeyCode.W, Enum.KeyCode.A, Enum.KeyCode.S, Enum.KeyCode.D, Enum.KeyCode.Space)
+end
+
+local function enableLocalMovement()
+    local char = player.Character
+    if not char then return end
+    local humanoid = char:FindFirstChildWhichIsA("Humanoid")
+    if humanoid then
+        humanoid.WalkSpeed = savedWalkSpeed or 16
+        humanoid.JumpPower = savedJumpPower or 50
+    end
+    ContextActionService:UnbindAction("DuelBlockMove")
+end
+
+-- Countdown coroutine for client UI
+local function countdown(seconds)
+    local start = tick()
+    while tick() - start < seconds do
+        local remaining = math.ceil(seconds - (tick() - start))
+        timerLabel.Text = "Starts in: " .. tostring(remaining)
+        RunService.Heartbeat:Wait()
+    end
+    timerLabel.Text = ""
+end
+
+-- Handlers for RemoteEvents
+DuelStarted.OnClientEvent:Connect(function(userId1, userId2, duelId)
+    -- Called when server announces a duel started
+    -- userId1 and userId2 are participant userIds (server-defined order). Check if this client is involved.
+    local myId = player.UserId
+    if userId1 == myId or userId2 == myId then
+        inQueue = false
+        inDuel = true
+        currentDuelId = duelId
+        -- identify opponent
+        local oppId = (userId1 == myId) and userId2 or userId1
+        opponentPlayer = Players:GetPlayerByUserId(oppId)
+        opponentLabel.Text = "Opponent: " .. (opponentPlayer and opponentPlayer.Name or ("UserId " .. tostring(oppId)))
+        setStatus("Duel starting")
+        -- optional: local pre-countdown and local movement lock for fairness visuals
+        spawn(function()
+            countdown(3) -- 3 second countdown shown locally
+            setStatus("In Duel")
+            -- We do NOT trust client for win detection; the server must handle that.
+            -- Local disabling of movement is optional; here we allow movement but you can lock if desired.
+            -- disableLocalMovement() -- uncomment if you want to freeze locally until server says go
+            wait(0.5)
+            -- enableLocalMovement() -- if you locked, re-enable
+        end)
+    end
+end)
+
+DuelEnded.OnClientEvent:Connect(function(winnerId, loserId)
+    -- Server notifies that duel ended. winnerId may be -1 or nil to indicate draw.
+    local myId = player.UserId
+    if not inDuel and not inQueue then
+        -- maybe a broadcast for others; ignore if not involved
+        return
+    end
+    -- Only react if we were involved in the duel
+    if inDuel or (winnerId == myId) or (loserId == myId) then
+        inDuel = false
+        currentDuelId = nil
+        opponentPlayer = nil
+        enableLocalMovement()
+        if winnerId == -1 or winnerId == nil then
+            setStatus("Duel ended: Draw")
+        elseif winnerId == myId then
+            setStatus("You won!")
+        else
+            setStatus("You lost.")
+        end
+        opponentLabel.Text = "Opponent: -"
+        joinButton.Text = "Join Duel"
+        joinButton.Active = true
+        joinButton.AutoButtonColor = true
+        joinButton.BackgroundColor3 = Color3.fromRGB(35, 150, 70)
+    end
+end)
+
+-- Clicking join sends a request to the server
+joinButton.MouseButton1Click:Connect(function()
+    if inQueue or inDuel then
+        -- Already queued / in duel; ignore or allow cancel if you implement it
+        return
+    end
+    -- Fire server join request. Server must validate and enqueue.
+    DuelRequest:FireServer()
+    inQueue = true
+    setStatus("Waiting in queue")
+    joinButton.Text = "Queued"
+    joinButton.Active = false
+    joinButton.AutoButtonColor = false
+    joinButton.BackgroundColor3 = Color3.fromRGB(120,120,120)
+end)
+
+-- If the player's character respawns, restore movement defaults
+player.CharacterAdded:Connect(function(char)
+    wait(0.2)
+    enableLocalMovement()
+end)
+
+-- Clean up if PlayerGui removed or script destroyed
+screenGui.Destroying:Connect(function()
+    enableLocalMovement()
+end)
+
+setStatus("Idle")
